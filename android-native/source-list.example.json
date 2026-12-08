@@ -1,0 +1,8 @@
+[
+  {
+    "name": "我的小说书源",
+    "filename": "sources/my-source.json",
+    "version": "1.0.0",
+    "description": "将 filename 替换为你托管的真实 JSON 书源相对路径，或改用 url 字段填写完整链接。"
+  }
+]

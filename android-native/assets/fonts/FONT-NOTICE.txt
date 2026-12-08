@@ -1,0 +1,13 @@
+Noto Serif SC
+=============
+
+This application bundles Noto Serif SC Regular as the Chinese reading face.
+
+- Source: Google Fonts, https://fonts.google.com/specimen/Noto+Serif+SC
+- File: NotoSerifSC-Regular.ttf (v36, static TTF, downloaded 2026-12-08)
+- License: SIL Open Font License, Version 1.1
+- License text: OFL.txt in this directory
+- The font is redistributed unmodified. Copyright and reserved-font-name
+  information is retained in the font's embedded name table.
+
+Noto is a trademark of Google LLC. Source is a trademark of Adobe.

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="paper">#F1F2EA</color>
+    <color name="ink">#15160F</color>
+    <color name="acid">#D8F455</color>
+    <color name="night">#11120D</color>
+    <color name="transparent">#00000000</color>
+</resources>
