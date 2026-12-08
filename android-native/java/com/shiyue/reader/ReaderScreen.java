@@ -36,6 +36,7 @@ public final class ReaderScreen extends FrameLayout {
     private final ReaderSettings settings;
     private final int stableTopInset;
     private final int stableBottomInset;
+    private int safeTop, safeBottom, safeLeft, safeRight;
     private final Map<Integer, String> chapterCache = new LinkedHashMap<Integer, String>(8, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<Integer, String> eldest) {
@@ -77,6 +78,17 @@ public final class ReaderScreen extends FrameLayout {
     private LinearLayout settingsPanel;
     private boolean settingsOpen;
     private android.view.GestureDetector gestureDetector;
+    private float touchStartX, touchStartY;
+    private boolean readingGesture, horizontalGesture, verticalGesture, multiplePointers;
+    private boolean startedAtBottom, startedAtTop;
+    private boolean restoringPosition;
+    private int chapterRequest;
+    private final List<CharSequence> readingPages = new ArrayList<>();
+    private int readingPage;
+    private TextView readingHeader, readingFooter, readingClock;
+    private final Runnable clockTick = new Runnable() {
+        public void run() { updateReadingFooter(); if (isAttachedToWindow()) postDelayed(this, 30000); }
+    };
 
     public ReaderScreen(MainActivity app, Book book, int chapterIndex, float initialFraction) {
         super(app);
@@ -88,6 +100,10 @@ public final class ReaderScreen extends FrameLayout {
         this.pendingFraction = Math.max(0f, Math.min(1f, initialFraction));
         this.stableTopInset = app.topInset;
         this.stableBottomInset = app.bottomInset;
+        safeTop = stableTopInset;
+        safeBottom = stableBottomInset;
+        safeLeft = app.leftInset;
+        safeRight = app.rightInset;
         setBackgroundColor(settings.background());
         setClickable(true);
     }
@@ -114,9 +130,19 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     private void buildShell() {
-        scroll = new ScrollView(app);
+        scroll = new ScrollView(app) {
+            @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+                return !settings.horizontalPaging() && super.onInterceptTouchEvent(event);
+            }
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                return settings.horizontalPaging() || super.onTouchEvent(event);
+            }
+            @Override public boolean onGenericMotionEvent(MotionEvent event) {
+                return !settings.horizontalPaging() && super.onGenericMotionEvent(event);
+            }
+        };
         scroll.setFillViewport(true);
-        scroll.setClipToPadding(false);
+        scroll.setClipToPadding(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.setBackgroundColor(settings.background());
@@ -150,6 +176,20 @@ public final class ReaderScreen extends FrameLayout {
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         article.post(() -> applyArticlePadding());
 
+        readingHeader = Ui.sans(app, "‹  " + book.title, 13f, settings.secondaryInk());
+        readingHeader.setSingleLine(true);
+        readingHeader.setEllipsize(TextUtils.TruncateAt.END);
+        readingHeader.setGravity(Gravity.CENTER_VERTICAL);
+        readingHeader.setOnClickListener(v -> closeReader());
+        readingHeader.setContentDescription("返回书架：" + book.title);
+        addView(readingHeader, new FrameLayout.LayoutParams(-1, Ui.dp(app, 44), Gravity.TOP));
+        readingFooter = Ui.sans(app, "", 12f, settings.secondaryInk());
+        readingFooter.setGravity(Gravity.CENTER_VERTICAL);
+        addView(readingFooter, new FrameLayout.LayoutParams(-1, Ui.dp(app, 36), Gravity.BOTTOM));
+        readingClock = Ui.sans(app, "", 12f, settings.secondaryInk());
+        readingClock.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        addView(readingClock, new FrameLayout.LayoutParams(-2, Ui.dp(app, 36), Gravity.BOTTOM | Gravity.END));
+        post(clockTick);
         buildTopChrome();
         buildBottomChrome();
         buildDrawer();
@@ -160,20 +200,173 @@ public final class ReaderScreen extends FrameLayout {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchStartX = event.getX();
+            touchStartY = event.getY();
+            horizontalGesture = verticalGesture = multiplePointers = false;
+            readingGesture = !drawerOpen && !settingsOpen && !loading && !error && !restoringPosition
+                    && chapterText != null
+                    && (!chromeVisible || (event.getY() > topChrome.getBottom()
+                    && event.getY() < bottomChrome.getTop()));
+            startedAtBottom = scroll != null && !scroll.canScrollVertically(1);
+            startedAtTop = scroll != null && !scroll.canScrollVertically(-1);
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) multiplePointers = true;
+        float dx = event.getX() - touchStartX;
+        float dy = event.getY() - touchStartY;
+        if (readingGesture && !multiplePointers && action == MotionEvent.ACTION_MOVE
+                && !horizontalGesture && !verticalGesture) {
+            int slop = android.view.ViewConfiguration.get(app).getScaledTouchSlop();
+            if (Math.max(Math.abs(dx), Math.abs(dy)) > slop) {
+                horizontalGesture = Math.abs(dx) > Math.abs(dy) * 1.2f;
+                verticalGesture = !horizontalGesture;
+                if (horizontalGesture) {
+                    MotionEvent cancel = MotionEvent.obtain(event);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                    if (gestureDetector != null) gestureDetector.onTouchEvent(cancel);
+                    cancel.recycle();
+                }
+            }
+        }
+        if (horizontalGesture) {
+            if (action == MotionEvent.ACTION_UP) {
+                if (settings.horizontalPaging() && !multiplePointers && Math.abs(dx) >= Ui.dp(app, 48))
+                    turnPage(dx < 0 ? 1 : -1);
+                horizontalGesture = false;
+                readingGesture = false;
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                horizontalGesture = false;
+                readingGesture = false;
+            }
+            return true;
+        }
         if (gestureDetector != null) gestureDetector.onTouchEvent(event);
-        return super.dispatchTouchEvent(event);
+        boolean edgeTurn = !settings.horizontalPaging() && action == MotionEvent.ACTION_UP && readingGesture && !multiplePointers && verticalGesture
+                && Math.abs(dy) >= Ui.dp(app, 56) && ((startedAtBottom && dy < 0) || (startedAtTop && dy > 0));
+        boolean handled;
+        if (edgeTurn) {
+            MotionEvent cancel = MotionEvent.obtain(event);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            handled = super.dispatchTouchEvent(cancel);
+            cancel.recycle();
+            // A fresh drag at the edge advances; reaching the bottom never skips unread text.
+            if (startedAtBottom && dy < 0) turnChapter(1);
+            else if (startedAtTop && dy > 0) turnChapter(-1);
+        } else handled = super.dispatchTouchEvent(event);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) readingGesture = false;
+        return handled;
+    }
+
+    private void turnPage(int direction) {
+        if (loading || error || restoringPosition || drawerOpen || settingsOpen) return;
+        if (settings.horizontalPaging() && !readingPages.isEmpty()) {
+            int columns = twoColumnsActive() ? 2 : 1;
+            int next = readingPage + direction * columns;
+            if (next < 0 || next >= readingPages.size()) turnChapter(direction);
+            else { readingPage = next; showReadingPage(); animatePage(direction); savePositionNow(); }
+            return;
+        }
+        int max = Math.max(0, article.getHeight() - scroll.getHeight());
+        int current = scroll.getScrollY();
+        int overlap = Math.round(settings.fontSizeSp * getResources().getDisplayMetrics().scaledDensity
+                * settings.lineHeight * 2);
+        int step = Math.max(Ui.dp(app, 80), scroll.getHeight() - article.getPaddingTop()
+                - article.getPaddingBottom() - overlap);
+        int target = ReaderPaging.target(current, max, step, direction);
+        if (target == current) {
+            turnChapter(direction);
+            return;
+        }
+        // Overlap keeps lines near either viewport edge readable in both chrome states.
+        scroll.scrollTo(0, target);
+        animatePage(direction);
+        scheduleSavePosition();
+        refreshBottomChrome();
+    }
+
+    private void turnChapter(int direction) {
+        if (loading || error || restoringPosition) return;
+        if (chapterIndex + direction < 0 || chapterIndex + direction >= book.chapters.size()) {
+            app.showSnackbar(direction > 0 ? "已读至全书末尾" : "已经是全书开头");
+            return;
+        }
+        goChapter(chapterIndex + direction, direction > 0 ? 0f : 1f);
+        setChromeVisible(false);
+        animatePage(direction);
+    }
+
+    private void animatePage(int direction) {
+        scroll.animate().cancel();
+        scroll.setTranslationX(Ui.dp(app, 32) * direction);
+        scroll.setAlpha(0.7f);
+        scroll.animate().translationX(0).alpha(1f).setDuration(150).start();
     }
 
     private void applyArticlePadding() {
         if (scroll == null || article == null) return;
-        int width = getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels;
+        int width = (getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels)
+                - safeLeft - safeRight;
         int maxText = Ui.dp(app, app.isExpanded
                 ? (twoColumnsActive() ? 1000 : 660)
                 : (twoColumnsActive() ? 900 : 720));
         int side = Math.max(Ui.dp(app, app.isExpanded ? 40 : 26), (width - maxText) / 2);
-        int top = stableTopInset + Ui.dp(app, 92);
-        int bottom = stableBottomInset + Ui.dp(app, 94);
-        article.setPadding(side, top, side, bottom);
+        // The safe area belongs to the viewport, never to the scrolling document.
+        // Otherwise padding disappears after the first page and text reaches the camera.
+        FrameLayout.LayoutParams viewport = (FrameLayout.LayoutParams) scroll.getLayoutParams();
+        int top = safeTop + Ui.dp(app, 48);
+        int bottom = safeBottom + Ui.dp(app, 40);
+        if (viewport.topMargin != top || viewport.bottomMargin != bottom
+                || viewport.leftMargin != safeLeft || viewport.rightMargin != safeRight) {
+            viewport.topMargin = top;
+            viewport.bottomMargin = bottom;
+            viewport.leftMargin = safeLeft;
+            viewport.rightMargin = safeRight;
+            scroll.setLayoutParams(viewport);
+        }
+        article.setPadding(side, Ui.dp(app, 8), side, Ui.dp(app, 8));
+        if (readingHeader != null) {
+            FrameLayout.LayoutParams header = (FrameLayout.LayoutParams) readingHeader.getLayoutParams();
+            header.topMargin = safeTop;
+            readingHeader.setLayoutParams(header);
+            readingHeader.setPadding(safeLeft + side, 0, safeRight + side, 0);
+            FrameLayout.LayoutParams footer = (FrameLayout.LayoutParams) readingFooter.getLayoutParams();
+            footer.bottomMargin = safeBottom;
+            readingFooter.setLayoutParams(footer);
+            readingFooter.setPadding(safeLeft + side, 0, safeRight + side, 0);
+            FrameLayout.LayoutParams clock = (FrameLayout.LayoutParams) readingClock.getLayoutParams();
+            clock.bottomMargin = safeBottom;
+            clock.rightMargin = safeRight + side;
+            readingClock.setLayoutParams(clock);
+        }
+    }
+
+    @Override
+    public android.view.WindowInsets onApplyWindowInsets(android.view.WindowInsets insets) {
+        int top, bottom, left, right;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets safe = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+            top = safe.top; bottom = safe.bottom; left = safe.left; right = safe.right;
+        } else {
+            top = insets.getStableInsetTop(); bottom = insets.getStableInsetBottom();
+            left = insets.getStableInsetLeft(); right = insets.getStableInsetRight();
+            if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                top = Math.max(top, cutout.getSafeInsetTop());
+                bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                left = Math.max(left, cutout.getSafeInsetLeft());
+                right = Math.max(right, cutout.getSafeInsetRight());
+            }
+        }
+        if (top != safeTop || bottom != safeBottom || left != safeLeft || right != safeRight) {
+            pendingFraction = computeFraction();
+            safeTop = top; safeBottom = bottom; safeLeft = left; safeRight = right;
+            applyArticlePadding();
+            if (chapterText != null) post(this::renderArticle);
+        }
+        return super.onApplyWindowInsets(insets);
     }
 
     @Override
@@ -319,6 +512,9 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     private void loadChapter(int index, float initialFraction) {
+        chapterRequest++;
+        MAIN.removeCallbacks(savePositionTask);
+        restoringPosition = true;
         if (book == null || !book.hasChapters()) {
             renderError("这本书没有可读的章节。");
             return;
@@ -349,6 +545,7 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     private void fetchChapter(final int index) {
+        final int request = chapterRequest;
         Source source = state.source(book.sourceId);
         if (source == null) {
             loading = false;
@@ -362,7 +559,7 @@ public final class ReaderScreen extends FrameLayout {
                 String text = SourceEngine.fetchChapter(source, book, index);
                 MAIN.post(() -> {
                     chapterCache.put(index, text);
-                    if (chapterIndex != index) return;
+                    if (chapterIndex != index || request != chapterRequest) return;
                     chapterText = text;
                     loading = false;
                     error = false;
@@ -370,7 +567,7 @@ public final class ReaderScreen extends FrameLayout {
                 });
             } catch (Exception exception) {
                 MAIN.post(() -> {
-                    if (chapterIndex != index) return;
+                    if (chapterIndex != index || request != chapterRequest) return;
                     loading = false;
                     error = true;
                     errorMessage = exception.getMessage() == null ? "网络没连上。" : exception.getMessage();
@@ -382,13 +579,16 @@ public final class ReaderScreen extends FrameLayout {
 
     private void renderArticle() {
         if (article == null) return;
+        if (settings.horizontalPaging() && chapterText != null) { paginateChapter(); return; }
+        readingPages.clear();
         article.removeAllViews();
         Chapter chapter = book.chapterAt(chapterIndex);
         if (chapter == null) return;
         TextView eyebrow = Ui.sansMedium(app, "第 " + (chapterIndex + 1) + " 章", 11f, settings.secondaryInk());
         eyebrow.setLetterSpacing(0.03f);
         article.addView(eyebrow);
-        TextView title = Ui.text(app, chapter.title, 27f, settings.ink(), app.theme.serifBold);
+        TextView title = Ui.text(app, chapter.title, 27f, settings.ink(),
+                android.graphics.Typeface.create(ReaderFonts.get(app, settings.fontFamily), android.graphics.Typeface.BOLD));
         title.setLineSpacing(0f, 1.22f);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -429,11 +629,96 @@ public final class ReaderScreen extends FrameLayout {
                 && getResources().getConfiguration().screenWidthDp >= 600;
     }
 
+    private TextView pageText(CharSequence text) {
+        TextView view = Ui.text(app, "", settings.fontSizeSp, settings.ink(),
+                ReaderFonts.get(app, settings.fontFamily), settings.lineHeight);
+        view.setText(text);
+        view.setIncludeFontPadding(false);
+        view.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
+        return view;
+    }
+
+    private void paginateChapter() {
+        if (getWidth() <= 0 || getHeight() <= 0) { post(this::renderArticle); return; }
+        float fraction = pendingFraction;
+        readingPages.clear();
+        int columns = twoColumnsActive() ? 2 : 1;
+        int gap = columns == 2 ? Ui.dp(app, 28) : 0;
+        int width = Math.max(1, (getWidth() - safeLeft - safeRight - article.getPaddingLeft()
+                - article.getPaddingRight() - gap) / columns);
+        int height = Math.max(Ui.dp(app, 80), getHeight() - safeTop - safeBottom - Ui.dp(app, 88)
+                - article.getPaddingTop() - article.getPaddingBottom());
+        android.text.SpannableStringBuilder text = new android.text.SpannableStringBuilder();
+        String title = book.chapterAt(chapterIndex).title;
+        text.append(title).append("\n\n");
+        text.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, title.length(), 33);
+        text.setSpan(new android.text.style.RelativeSizeSpan(1.22f), 0, title.length(), 33);
+        for (String paragraph : chapterText.replace("\r", "").split("\n+")) {
+            String trimmed = paragraph.trim();
+            if (!trimmed.isEmpty()) text.append("　　").append(trimmed).append("\n\n");
+        }
+        int start = 0;
+        while (start < text.length()) {
+            CharSequence remaining = text.subSequence(start, text.length());
+            TextView probe = pageText(remaining);
+            probe.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            android.text.Layout layout = probe.getLayout();
+            int lines = 0;
+            while (lines < layout.getLineCount() && layout.getLineBottom(lines) <= height) lines++;
+            int end = layout.getLineEnd(Math.max(0, lines - 1));
+            if (end <= 0) break;
+            readingPages.add(remaining.subSequence(0, end));
+            start += end;
+        }
+        if (readingPages.isEmpty()) readingPages.add("");
+        int spreads = (readingPages.size() + columns - 1) / columns;
+        readingPage = Math.max(0, Math.min(spreads - 1, Math.round(fraction * (spreads - 1)))) * columns;
+        restoringPosition = false;
+        showReadingPage();
+    }
+
+    private void showReadingPage() {
+        article.removeAllViews();
+        LinearLayout row = Ui.row(app);
+        row.setGravity(Gravity.TOP);
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        int columns = twoColumnsActive() ? 2 : 1;
+        for (int i = 0; i < columns; i++) {
+            TextView text = pageText(readingPage + i < readingPages.size() ? readingPages.get(readingPage + i) : "");
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i > 0) params.leftMargin = Ui.dp(app, 28);
+            row.addView(text, params);
+        }
+        article.addView(row);
+        scroll.scrollTo(0, 0);
+        pendingFraction = computeFraction();
+        refreshBottomChrome();
+    }
+
+    private void updateReadingFooter() {
+        if (readingFooter == null) return;
+        int columns = twoColumnsActive() ? 2 : 1;
+        String position = settings.horizontalPaging() && !readingPages.isEmpty()
+                ? (readingPage / columns + 1) + "/" + ((readingPages.size() + columns - 1) / columns) + " · 本章"
+                : "第 " + (chapterIndex + 1) + "/" + book.chapters.size() + " 章";
+        android.os.BatteryManager battery = (android.os.BatteryManager) app.getSystemService(Context.BATTERY_SERVICE);
+        int level = battery == null ? -1 : battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+        String time = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(new java.util.Date());
+        readingFooter.setText(position);
+        readingClock.setText(time + (level >= 0 && level <= 100 ? "  ▱ " + level + "%" : ""));
+        readingClock.setTextColor(settings.secondaryInk());
+        readingFooter.setTextColor(settings.secondaryInk());
+        readingHeader.setTextColor(settings.secondaryInk());
+    }
+
     private void renderTwoColumns(String[] rawParagraphs) {
-        int width = getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels;
+        int width = (getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels)
+                - safeLeft - safeRight;
         int gap = Ui.dp(app, app.isExpanded ? 36 : 24);
         int columnWidth = Math.max(1, (width - article.getPaddingLeft() - article.getPaddingRight() - gap) / 2);
-        int viewport = getHeight() > 0 ? getHeight() : getResources().getDisplayMetrics().heightPixels;
+        int viewport = (getHeight() > 0 ? getHeight() : getResources().getDisplayMetrics().heightPixels)
+                - safeTop - safeBottom - Ui.dp(app, 112);
         int height = Math.max(Ui.dp(app, 160), viewport - article.getPaddingTop()
                 - article.getPaddingBottom() - Ui.dp(app, 110));
         List<LinearLayout> columns = new ArrayList<>();
@@ -497,7 +782,7 @@ public final class ReaderScreen extends FrameLayout {
 
     private TextView paragraphView(String text, boolean firstOverall, boolean firstInColumn) {
         TextView paragraph = Ui.text(app, (firstOverall ? "" : "　　") + text, settings.fontSizeSp,
-                settings.ink(), app.theme.serif, settings.lineHeight);
+                settings.ink(), ReaderFonts.get(app, settings.fontFamily), settings.lineHeight);
         paragraph.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_HIGH_QUALITY);
         return paragraph;
     }
@@ -554,27 +839,22 @@ public final class ReaderScreen extends FrameLayout {
         end.setGravity(Gravity.CENTER_HORIZONTAL);
         end.setPadding(0, Ui.dp(app, 26), 0, 0);
         boolean last = chapterIndex >= book.chapters.size() - 1;
-        TextView label = Ui.sans(app, last ? "全书完" : "本章完", 12f, settings.secondaryInk());
+        TextView label = Ui.sans(app, last ? "全书完" : (settings.horizontalPaging()
+                ? "继续左滑，阅读下一章" : "继续上滑，阅读下一章"), 12f, settings.secondaryInk());
         end.addView(label);
-        TextView action = Ui.button(app, app.theme, last ? "完成" : "下一章", Ui.ButtonStyle.SECONDARY,
-                v -> {
-                    if (last) closeReader();
-                    else goChapter(chapterIndex + 1, 0f);
-                });
-        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, Ui.dp(app, 48));
-        actionParams.topMargin = Ui.dp(app, 16);
-        end.addView(action, actionParams);
         article.addView(end);
     }
 
     private void restorePendingScroll() {
+        restoringPosition = true;
+        final int request = chapterRequest;
         final float fraction = pendingFraction;
-        pendingFraction = 0f;
         article.post(() -> {
-            if (scroll == null) return;
+            if (scroll == null || request != chapterRequest) return;
             int max = Math.max(0, article.getHeight() - scroll.getHeight());
             scroll.scrollTo(0, Math.round(max * fraction));
+            restoringPosition = false;
+            refreshBottomChrome();
         });
     }
 
@@ -607,6 +887,7 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     private void refreshBottomChrome() {
+        updateReadingFooter();
         if (bottomChrome == null) return;
         float fraction = computeFraction();
         if (percentLabel != null) percentLabel.setText(Math.round(fraction * 100) + "%");
@@ -615,6 +896,12 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     private float computeFraction() {
+        if (loading || error || restoringPosition) return pendingFraction;
+        if (settings.horizontalPaging() && !readingPages.isEmpty()) {
+            int columns = twoColumnsActive() ? 2 : 1;
+            int spreads = (readingPages.size() + columns - 1) / columns;
+            return spreads <= 1 ? 1f : (readingPage / columns) / (float) (spreads - 1);
+        }
         if (scroll == null || article == null) return 0f;
         int max = article.getHeight() - scroll.getHeight();
         if (max <= 0) return 1f;
@@ -627,7 +914,7 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     private void savePositionNow() {
-        if (book == null) return;
+        if (book == null || loading || error || restoringPosition) return;
         float fraction = computeFraction();
         boolean finished = chapterIndex >= book.chapters.size() - 1 && fraction >= 0.985f;
         state.saveProgress(book, chapterIndex, fraction, finished);
@@ -855,6 +1142,38 @@ public final class ReaderScreen extends FrameLayout {
         hint.setPadding(0, Ui.dp(app, 5), 0, Ui.dp(app, 22));
         body.addView(hint);
 
+        TextView modeLabel = Ui.sansMedium(app, "翻页方式", 13f, settings.ink());
+        body.addView(modeLabel);
+        LinearLayout modes = Ui.row(app);
+        String[] modeNames = {"左右翻页", "上下滚动"};
+        String[] modeKeys = {"horizontal", "vertical"};
+        for (int i = 0; i < modeKeys.length; i++) {
+            final String key = modeKeys[i];
+            boolean selected = key.equals(settings.readingMode);
+            TextView option = Ui.sansMedium(app, modeNames[i], 13f,
+                    selected ? settings.background() : settings.ink());
+            option.setGravity(Gravity.CENTER);
+            option.setBackground(selected ? Ui.rounded(app, settings.ink(), 22)
+                    : Ui.outlined(app, Color.TRANSPARENT, settings.line(), 1f, 22));
+            option.setSelected(selected);
+            option.setFocusable(true);
+            option.setContentDescription("翻页方式：" + modeNames[i] + (selected ? "，已选中" : ""));
+            option.setOnClickListener(v -> {
+                if (key.equals(settings.readingMode)) return;
+                scroll.fling(0);
+                settings.readingMode = key;
+                state.setReaderSettings(settings);
+                renderChapterPreservingScroll();
+                renderSettings();
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, Ui.dp(app, 44), 1f);
+            params.topMargin = Ui.dp(app, 8);
+            params.bottomMargin = Ui.dp(app, 20);
+            if (i > 0) params.leftMargin = Ui.dp(app, 8);
+            modes.addView(option, params);
+        }
+        body.addView(modes);
+
         TextView themeLabel = Ui.sansMedium(app, "纸张", 12f, settings.secondaryInk());
         body.addView(themeLabel);
         LinearLayout themes = Ui.row(app);
@@ -905,6 +1224,40 @@ public final class ReaderScreen extends FrameLayout {
         fontRow.addView(stepButton("+", v -> changeFontSize(1)));
         body.addView(fontRow);
         body.addView(settingsDivider());
+
+        TextView faceLabel = Ui.sansMedium(app, "字体", 13f, settings.ink());
+        faceLabel.setPadding(0, Ui.dp(app, 12), 0, Ui.dp(app, 8));
+        body.addView(faceLabel);
+        android.widget.HorizontalScrollView facesScroll = Ui.horizontalScroll(app);
+        LinearLayout faces = Ui.row(app);
+        for (int i = 0; i < ReaderFonts.KEYS.length; i++) {
+            final String key = ReaderFonts.KEYS[i];
+            boolean selected = key.equals(settings.fontFamily);
+            TextView chip = Ui.text(app, ReaderFonts.NAMES[i], 14f,
+                    selected ? settings.background() : settings.ink(), ReaderFonts.get(app, key));
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(Ui.dp(app, 14), 0, Ui.dp(app, 14), 0);
+            chip.setBackground(selected ? Ui.rounded(app, settings.ink(), 20)
+                    : Ui.outlined(app, Color.TRANSPARENT, settings.line(), 1f, 20));
+            chip.setSelected(selected);
+            chip.setFocusable(true);
+            chip.setContentDescription("字体：" + ReaderFonts.NAMES[i] + (selected ? "，已选中" : ""));
+            chip.setOnClickListener(v -> {
+                if (key.equals(settings.fontFamily)) return;
+                settings.fontFamily = key;
+                state.setReaderSettings(settings);
+                renderChapterPreservingScroll();
+                renderSettings();
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, Ui.dp(app, 44));
+            params.rightMargin = Ui.dp(app, 8);
+            faces.addView(chip, params);
+        }
+        facesScroll.addView(faces);
+        body.addView(facesScroll);
+        TextView faceHint = Ui.sans(app, "跟随系统使用设备默认字体，效果取决于系统字体设置。", 11f, settings.secondaryInk());
+        faceHint.setPadding(0, Ui.dp(app, 8), 0, 0);
+        body.addView(faceHint);
 
         TextView lineLabel = Ui.sansMedium(app, "行距", 13f, settings.ink());
         lineLabel.setPadding(0, Ui.dp(app, 16), 0, Ui.dp(app, 8));
@@ -977,14 +1330,19 @@ public final class ReaderScreen extends FrameLayout {
         body.addView(columnHint);
 
         TextView preview = Ui.text(app, "　　风来的时候，书页轻轻翻了一下。", settings.fontSizeSp,
-                settings.ink(), app.theme.serif, settings.lineHeight);
+                settings.ink(), ReaderFonts.get(app, settings.fontFamily), settings.lineHeight);
         preview.setPadding(Ui.dp(app, 16), Ui.dp(app, 18), Ui.dp(app, 16), Ui.dp(app, 18));
         preview.setBackground(Ui.rounded(app, Theme.alpha(settings.ink(), 0.05f), 16));
         LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         previewParams.topMargin = Ui.dp(app, 22);
         body.addView(preview, previewParams);
-        settingsPanel.addView(body);
+        ScrollView settingsScroll = new ScrollView(app);
+        settingsScroll.setFillViewport(false);
+        settingsScroll.addView(body);
+        int available = getHeight() > 0 ? getHeight() : getResources().getDisplayMetrics().heightPixels;
+        settingsPanel.addView(settingsScroll, new LinearLayout.LayoutParams(-1,
+                Math.min(Ui.dp(app, 740), Math.max(Ui.dp(app, 180), available - stableTopInset - Ui.dp(app, 48)))));
     }
 
     private View stepButton(String label, View.OnClickListener click) {
@@ -1103,6 +1461,7 @@ public final class ReaderScreen extends FrameLayout {
     }
 
     public void finishSession() {
+        removeCallbacks(clockTick);
         pauseSession();
         savePositionNow();
     }

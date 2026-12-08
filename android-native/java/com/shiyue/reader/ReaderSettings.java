@@ -12,6 +12,10 @@ public final class ReaderSettings {
     public String theme = THEME_PAPER;
     public int fontSizeSp = 19;
     public float lineHeight = 1.7f;
+    public String fontFamily = "serif";
+    public String readingMode = "horizontal";
+
+    public boolean horizontalPaging() { return "horizontal".equals(readingMode); }
     /** 1 = single readable stream, 2 = two-column spreads on wide screens. */
     public int columns = 2;
 
@@ -20,6 +24,8 @@ public final class ReaderSettings {
         copy.theme = theme;
         copy.fontSizeSp = fontSizeSp;
         copy.lineHeight = lineHeight;
+        copy.fontFamily = fontFamily;
+        copy.readingMode = readingMode;
         copy.columns = columns;
         return copy;
     }
@@ -30,6 +36,8 @@ public final class ReaderSettings {
             json.put("theme", theme);
             json.put("fontSizeSp", fontSizeSp);
             json.put("lineHeight", lineHeight);
+            json.put("fontFamily", fontFamily);
+            json.put("readingMode", readingMode);
             json.put("columns", columns);
         } catch (Exception ignored) {
         }
@@ -43,6 +51,10 @@ public final class ReaderSettings {
         settings.fontSizeSp = Math.max(15, Math.min(26, json.optInt("fontSizeSp", 19)));
         settings.lineHeight = (float) Math.max(1.45, Math.min(2.1, json.optDouble("lineHeight", 1.7)));
         settings.columns = json.optInt("columns", 2) == 2 ? 2 : 1;
+        settings.readingMode = "vertical".equals(json.optString("readingMode")) ? "vertical" : "horizontal";
+        String font = json.optString("fontFamily", "serif");
+        if ("system".equals(font) || "sans".equals(font) || "kai".equals(font) || "xiaowei".equals(font))
+            settings.fontFamily = font;
         return settings;
     }
 

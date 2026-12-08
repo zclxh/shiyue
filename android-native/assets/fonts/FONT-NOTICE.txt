@@ -11,3 +11,10 @@ This application bundles Noto Serif SC Regular as the Chinese reading face.
   information is retained in the font's embedded name table.
 
 Noto is a trademark of Google LLC. Source is a trademark of Adobe.
+
+Additional unmodified fonts (SIL Open Font License 1.1):
+- Ma Shan Zheng: https://github.com/google/fonts/tree/main/ofl/mashanzheng
+  File: MaShanZheng-Regular.ttf; license: MaShanZheng-OFL.txt
+- ZCOOL XiaoWei: https://github.com/google/fonts/tree/main/ofl/zcoolxiaowei
+  File: ZCOOLXiaoWei-Regular.ttf; license: ZCOOLXiaoWei-OFL.txt
+Copyright and reserved font names are preserved in the accompanying licenses.

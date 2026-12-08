@@ -45,8 +45,8 @@ PLATFORM = PLATFORM_DIRS[0] if PLATFORM_DIRS else SDK / "platforms" / "android-3
 ANDROID_JAR = PLATFORM / "android.jar"
 BUILD = ANDROID / "build"
 DIST = ANDROID / "dist"
-VERSION_CODE = 10
-VERSION_NAME = "2.6.0"
+VERSION_CODE = 14
+VERSION_NAME = "2.8.0"
 APK_NAME = f"Shiyue-{VERSION_NAME}.apk"
 
 JDK_CANDIDATES = []
